@@ -118,3 +118,10 @@ if settings.DEBUG:
         urlpatterns = [path('__debug__/', include(debug_toolbar.urls))] + urlpatterns
     except ImportError:
         pass
+
+# --- enterprise_features patch: do not edit by hand ---
+from django.urls import include as _ent_include, path as _ent_path
+urlpatterns += [
+    _ent_path("api/enterprise/", _ent_include("enterprise_features.urls")),
+]
+# --- end enterprise_features patch ---
