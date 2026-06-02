@@ -1,0 +1,42 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Workflow — {{ project.title|default:"Project" }}</title>
+
+  <!-- Tailwind via CDN (no build step). For production hardening, swap to a
+       precompiled stylesheet. -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="{% static 'enterprise_features/dashboard.css' %}">
+
+  <!-- React + htm (JSX-without-build). UMD bundles. -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/htm@3.1.1/dist/htm.umd.js"></script>
+
+  <script>
+    // Bootstrap data — read once at page load, available to dashboard.js as
+    // window.LS_ENTERPRISE_BOOTSTRAP. Keep this minimal; everything else
+    // comes from REST.
+    window.LS_ENTERPRISE_BOOTSTRAP = {
+      projectId: {{ project.id }},
+      projectTitle: "{{ project.title|escapejs }}",
+      currentUser: {
+        id: {{ request.user.id|default:0 }},
+        username: "{{ request.user.username|escapejs }}",
+        email: "{{ request.user.email|escapejs }}",
+        isStaff: {% if request.user.is_staff %}true{% else %}false{% endif %},
+      },
+      apiBase: "/api/enterprise",
+      lsApiBase: "/api",
+      labelStudioBase: "{{ request.scheme }}://{{ request.get_host }}",
+      csrfToken: "{{ csrf_token }}",
+    };
+  </script>
+</head>
+<body class="bg-slate-50">
+  <div id="root"></div>
+  <script src="{% static 'enterprise_features/dashboard.js' %}"></script>
+</body>
+</html>

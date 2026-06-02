@@ -121,7 +121,114 @@ if settings.DEBUG:
 
 # --- enterprise_features patch: do not edit by hand ---
 from django.urls import include as _ent_include, path as _ent_path
+from rest_framework.response import Response as _EntResponse
+from rest_framework.views import APIView as _EntAPIView
+from rest_framework.permissions import IsAuthenticated as _EntIsAuthenticated
+
+
+def _comment_to_frontend(c):
+    """Translate our Comment model to the shape the OSS labeling UI expects."""
+    from enterprise_features.models import CommentTarget
+    return {
+        'id': c.id,
+        'text': c.body,
+        'annotation': c.parent_id if c.parent_kind == CommentTarget.ANNOTATION else None,
+        'task': c.parent_id if c.parent_kind == CommentTarget.TASK else None,
+        'project': c.project_id,
+        'created_by': {
+            'id': c.author_id,
+            'email': getattr(c.author, 'email', ''),
+            'first_name': getattr(c.author, 'first_name', ''),
+            'last_name': getattr(c.author, 'last_name', ''),
+        } if c.author_id else None,
+        'created_at': c.created_at.isoformat() if c.created_at else None,
+        'updated_at': c.updated_at.isoformat() if c.updated_at else None,
+        'resolved': c.resolved_at is not None,
+        'is_resolved': c.resolved_at is not None,
+        'resolved_by': c.resolved_by_id,
+    }
+
+
+class _CommentsListAPI(_EntAPIView):
+    """
+    GET  /api/comments/?annotation=<id>&project=<id>  — list comments
+    POST /api/comments/?project=<id>                  — create comment
+    """
+    permission_classes = [_EntIsAuthenticated]
+
+    def get(self, request):
+        from enterprise_features.models import Comment, CommentTarget
+        annotation_id = request.query_params.get('annotation')
+        task_id = request.query_params.get('task')
+        project_id = request.query_params.get('project')
+        qs = Comment.objects.select_related('author', 'resolved_by')
+        if project_id:
+            qs = qs.filter(project_id=project_id)
+        if annotation_id:
+            qs = qs.filter(parent_kind=CommentTarget.ANNOTATION, parent_id=annotation_id)
+        elif task_id:
+            qs = qs.filter(parent_kind=CommentTarget.TASK, parent_id=task_id)
+        return _EntResponse([_comment_to_frontend(c) for c in qs])
+
+    def post(self, request):
+        from enterprise_features.models import Comment, CommentTarget
+        annotation_id = request.data.get('annotation')
+        task_id = request.data.get('task')
+        text = request.data.get('text', '').strip()
+        project_id = request.data.get('project') or request.query_params.get('project')
+        if not text:
+            return _EntResponse({'text': ['This field may not be blank.']}, status=400)
+        if annotation_id:
+            parent_kind, parent_id = CommentTarget.ANNOTATION, annotation_id
+        elif task_id:
+            parent_kind, parent_id = CommentTarget.TASK, task_id
+        else:
+            return _EntResponse({'error': 'annotation or task is required'}, status=400)
+        comment = Comment.objects.create(
+            project_id=project_id,
+            parent_kind=parent_kind,
+            parent_id=parent_id,
+            author=request.user,
+            body=text,
+        )
+        comment.refresh_from_db()
+        return _EntResponse(_comment_to_frontend(comment), status=201)
+
+
+class _CommentDetailAPI(_EntAPIView):
+    """
+    PATCH  /api/comments/<pk>/  — update text
+    DELETE /api/comments/<pk>/  — delete
+    """
+    permission_classes = [_EntIsAuthenticated]
+
+    def _get_comment(self, pk, user):
+        from enterprise_features.models import Comment
+        from django.shortcuts import get_object_or_404
+        comment = get_object_or_404(Comment, pk=pk)
+        if not user.is_superuser and comment.author_id != user.pk:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied('You can only edit your own comments.')
+        return comment
+
+    def patch(self, request, pk):
+        comment = self._get_comment(pk, request.user)
+        text = request.data.get('text')
+        if text is not None:
+            comment.body = text.strip()
+            comment.save(update_fields=['body', 'updated_at'])
+        return _EntResponse(_comment_to_frontend(comment))
+
+    def delete(self, request, pk):
+        comment = self._get_comment(pk, request.user)
+        comment.delete()
+        return _EntResponse(status=204)
+
+
 urlpatterns += [
     _ent_path("api/enterprise/", _ent_include("enterprise_features.urls")),
+    _ent_path("enterprise/", _ent_include("enterprise_features.frontend_urls")),
+    _ent_path("api/comments/", _CommentsListAPI.as_view(), name="comments-list"),
+    _ent_path("api/comments/<int:pk>/", _CommentDetailAPI.as_view(), name="comments-detail"),
 ]
 # --- end enterprise_features patch ---

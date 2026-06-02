@@ -21,6 +21,7 @@ from drf_spectacular.utils import OpenApiExample, OpenApiParameter, OpenApiRespo
 from projects.functions.stream_history import fill_history_annotation
 from projects.models import Project
 from rest_framework import generics, viewsets
+from rest_framework.settings import api_settings
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
@@ -49,6 +50,12 @@ from webhooks.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+try:
+    from enterprise_features.permissions import EnterpriseProjectAccessPermission
+    _ENTERPRISE_PERMS = [EnterpriseProjectAccessPermission]
+except ImportError:
+    _ENTERPRISE_PERMS = []
 
 
 # TODO: fix after switch to api/tasks from api/dm/tasks
@@ -181,6 +188,7 @@ class TaskListAPI(DMTaskListAPI):
         GET=all_permissions.tasks_view,
         POST=all_permissions.tasks_create,
     )
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ['project']
 
@@ -283,6 +291,7 @@ class TaskAPI(generics.RetrieveUpdateDestroyAPIView):
         PATCH=all_permissions.tasks_change,
         DELETE=all_permissions.tasks_delete,
     )
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
 
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
@@ -640,6 +649,7 @@ class AnnotationAPI(generics.RetrieveUpdateDestroyAPIView):
         PATCH=all_permissions.annotations_change,
         DELETE=all_permissions.annotations_delete,
     )
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
 
     serializer_class = AnnotationSerializer
     queryset = Annotation.objects.all()
@@ -757,6 +767,7 @@ class AnnotationsListAPI(GetParentObjectMixin, generics.ListCreateAPIView):
         GET=all_permissions.annotations_view,
         POST=all_permissions.annotations_create,
     )
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     parent_queryset = Task.objects.all()
 
     serializer_class = AnnotationSerializer

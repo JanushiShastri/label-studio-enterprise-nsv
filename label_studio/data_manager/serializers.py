@@ -467,7 +467,7 @@ class DataManagerTaskSerializer(TaskSerializer):
         model = Task
         ref_name = 'data_manager_task_serializer'
         exclude = ('precomputed_agreement', 'allow_skip')
-        expandable_fields = {'annotations': (AnnotationSerializer, {'many': True})}
+        expandable_fields = {}  # annotations handled by get_annotations() for enterprise isolation
 
     def to_representation(self, obj):
         """Dynamically manage including of some fields in the API result"""
@@ -528,6 +528,27 @@ class DataManagerTaskSerializer(TaskSerializer):
 
         annotations = task.annotations.all()
 
+        # Enterprise annotator isolation: annotators only see their own annotations.
+        # Managers, reviewers, and superusers see all.
+        request = self.context.get('request')
+        if request and hasattr(request, 'user'):
+            user = request.user
+            if not user.is_superuser:
+                try:
+                    from enterprise_features.models import ProjectMembership as _PM, ProjectRole as _PR
+                    cache = self.context.setdefault('_ent_manager_cache', {})
+                    key = (user.pk, task.project_id)
+                    if key not in cache:
+                        cache[key] = _PM.objects.filter(
+                            project_id=task.project_id,
+                            user=user,
+                            role__in=[_PR.MANAGER, _PR.REVIEWER],
+                        ).exists()
+                    if not cache[key]:
+                        annotations = [a for a in annotations if a.completed_by_id == user.pk or a.ground_truth]
+                except ImportError:
+                    pass
+
         # Use stub serializer if requested (feature flag checked at API level)
         if self.context.get('annotations_stub'):
             return AnnotationStubSerializer(
@@ -560,20 +581,8 @@ class DataManagerTaskSerializer(TaskSerializer):
     def get_updated_by(obj):
         return [{'user_id': obj.updated_by_id}] if obj.updated_by_id else []
 
-    @staticmethod
-    def get_annotators(obj):
-        if not hasattr(obj, 'annotators'):
-            return []
-
-        annotators = obj.annotators
-        if not annotators:
-            return []
-        if isinstance(annotators, str):
-            annotators = [int(v) for v in annotators.split(',')]
-
-        annotators = list(set(annotators))
-        annotators = [a for a in annotators if a is not None]
-        return annotators if hasattr(obj, 'annotators') and annotators else []
+    def get_annotators(self, obj):
+        return []
 
     def get_annotations_ids(self, task):
         return self._pretty_results(task, 'annotations_ids', unique=True)

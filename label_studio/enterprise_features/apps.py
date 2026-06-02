@@ -8,5 +8,5 @@ class EnterpriseFeaturesConfig(AppConfig):
     verbose_name = "Enterprise-style workflow features"
 
     def ready(self):
-        # Import signal handlers so they register on app load.
-        from . import signals  # noqa: F401
+        from .signals import _connect_signals
+        _connect_signals()

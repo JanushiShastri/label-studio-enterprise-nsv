@@ -32,6 +32,13 @@ from .models import (
 )
 
 
+class AnnotatorBlocked(Exception):
+    """Raised when a member exists but cannot pull tasks (paused or capped)."""
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def get_workflow(project) -> ProjectWorkflowSettings:
     """Return (creating if missing) the workflow row for a project."""
     settings, _ = ProjectWorkflowSettings.objects.get_or_create(project=project)
@@ -55,7 +62,12 @@ def next_task_for_annotation(user, project):
     Return the next Task this user should annotate in this project, or None
     if no work is available.
 
+    Raises AnnotatorBlocked if the user is paused or has hit max_annotations
+    on this project — surfacing this distinctly from "no work" lets the
+    UI tell annotators why their queue is empty.
+
     Algorithm:
+      - Check membership; bail if user is paused or capped.
       - Filter to tasks in this project.
       - Exclude tasks the user has already annotated (no double dipping).
       - Exclude tasks that already have >= N distinct annotators where N =
@@ -69,6 +81,28 @@ def next_task_for_annotation(user, project):
     from tasks.models import Annotation, Task
 
     workflow = get_workflow(project)
+
+    # 0. Membership / pause / cap check.
+    membership = ProjectMembership.objects.filter(
+        project=project, user=user
+    ).first()
+    if membership is not None:
+        if membership.is_paused:
+            raise AnnotatorBlocked(
+                f"You are paused on this project: "
+                f"{membership.paused_reason or 'no reason given'}"
+            )
+        if membership.max_annotations is not None:
+            submitted = Annotation.objects.filter(
+                task__project=project,
+                completed_by=user,
+                was_cancelled=False,
+            ).count()
+            if submitted >= membership.max_annotations:
+                raise AnnotatorBlocked(
+                    f"You have reached the annotation cap "
+                    f"({membership.max_annotations}) for this project."
+                )
 
     # 1. Base queryset: tasks belonging to this project.
     qs = Task.objects.filter(project=project)
@@ -151,7 +185,9 @@ def next_annotation_for_review(user, project):
         )
         qs = qs.filter(Exists(assignment_exists))
 
-    return qs.order_by("id").first()
+    # Newest-first so reviewers see the most recently submitted annotation
+    # immediately after it is added, rather than having to drain older items first.
+    return qs.order_by("-id").first()
 
 
 # ---------------------------------------------------------------------------

@@ -67,6 +67,12 @@ from label_studio.core.utils.common import load_func
 
 logger = logging.getLogger(__name__)
 
+try:
+    from enterprise_features.permissions import EnterpriseProjectAccessPermission
+    _ENTERPRISE_PERMS = [EnterpriseProjectAccessPermission]
+except ImportError:
+    _ENTERPRISE_PERMS = []
+
 ProjectImportPermission = load_func(settings.PROJECT_IMPORT_PERMISSION)
 
 _result_schema = {
@@ -169,6 +175,7 @@ class ProjectListAPI(generics.ListCreateAPIView):
         GET=all_permissions.projects_view,
         POST=all_permissions.projects_create,
     )
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     pagination_class = ProjectListPagination
 
     def get_queryset(self):
@@ -237,6 +244,7 @@ class ProjectCountsListAPI(generics.ListAPIView):
     permission_required = ViewClassPermission(
         GET=all_permissions.projects_view,
     )
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     pagination_class = ProjectListPagination
 
     def get_queryset(self):
@@ -368,6 +376,7 @@ class ProjectAPI(generics.RetrieveUpdateDestroyAPIView):
         PUT=all_permissions.projects_change,
         POST=all_permissions.projects_create,
     )
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     serializer_class = ProjectSerializer
 
     redirect_route = 'projects:project-detail'
@@ -439,6 +448,7 @@ class ProjectAPI(generics.RetrieveUpdateDestroyAPIView):
 @extend_schema(exclude=True)
 class ProjectNextTaskAPI(generics.RetrieveAPIView):
     permission_required = all_permissions.tasks_view
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     serializer_class = TaskWithAnnotationsAndPredictionsAndDraftsSerializer
     queryset = Project.objects.all()
 
@@ -464,6 +474,7 @@ class ProjectNextTaskAPI(generics.RetrieveAPIView):
 @extend_schema(exclude=True)
 class LabelStreamHistoryAPI(generics.RetrieveAPIView):
     permission_required = all_permissions.tasks_view
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     queryset = Project.objects.all()
 
     def get(self, request, *args, **kwargs):
@@ -492,7 +503,7 @@ class LabelStreamHistoryAPI(generics.RetrieveAPIView):
 )
 class LabelConfigValidateAPI(generics.CreateAPIView):
     parser_classes = (JSONParser, FormParser, MultiPartParser)
-    permission_classes = (AllowAny,)
+    permission_classes = (AllowAny, *_ENTERPRISE_PERMS)
     serializer_class = ProjectLabelConfigSerializer
 
     def post(self, request, *args, **kwargs):
@@ -540,6 +551,7 @@ class ProjectLabelConfigValidateAPI(generics.RetrieveAPIView):
     parser_classes = (JSONParser, FormParser, MultiPartParser)
     serializer_class = ProjectLabelConfigSerializer
     permission_required = all_permissions.projects_change
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     queryset = Project.objects.all()
 
     def post(self, request, *args, **kwargs):
@@ -562,6 +574,7 @@ class ProjectSummaryAPI(generics.RetrieveAPIView):
     parser_classes = (JSONParser,)
     serializer_class = ProjectSummarySerializer
     permission_required = all_permissions.projects_view
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     queryset = ProjectSummary.objects.all()
 
     @extend_schema(exclude=True)
@@ -581,6 +594,7 @@ class ProjectSummaryResetAPI(GetParentObjectMixin, generics.CreateAPIView):
     permission_required = ViewClassPermission(
         POST=all_permissions.projects_reset_cache,
     )
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
 
     @extend_schema(exclude=True)
     def post(self, *args, **kwargs):
@@ -628,7 +642,7 @@ class ProjectSummaryResetAPI(GetParentObjectMixin, generics.CreateAPIView):
 )
 class ProjectImportAPI(generics.RetrieveAPIView):
     permission_required = all_permissions.projects_change
-    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + [ProjectImportPermission]
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + [ProjectImportPermission] + _ENTERPRISE_PERMS
     parser_classes = (JSONParser,)
     serializer_class = ProjectImportSerializer
     queryset = ProjectImport.objects.all()
@@ -666,7 +680,7 @@ class ProjectImportAPI(generics.RetrieveAPIView):
 )
 class ProjectReimportAPI(generics.RetrieveAPIView):
     permission_required = all_permissions.projects_change
-    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + [ProjectImportPermission]
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + [ProjectImportPermission] + _ENTERPRISE_PERMS
     parser_classes = (JSONParser,)
     serializer_class = ProjectReimportSerializer
     queryset = ProjectReimport.objects.all()
@@ -728,6 +742,7 @@ class ProjectTaskListAPI(GetParentObjectMixin, generics.ListCreateAPIView, gener
         POST=all_permissions.tasks_change,
         DELETE=all_permissions.tasks_delete,
     )
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     serializer_class = TaskSerializer
     redirect_route = 'projects:project-settings'
     redirect_kwarg = 'pk'
@@ -807,6 +822,7 @@ def read_templates_and_groups():
 class TemplateListAPI(generics.ListAPIView):
     parser_classes = (JSONParser, FormParser, MultiPartParser)
     permission_required = all_permissions.projects_view
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     # load this once in memory for performance
     templates_and_groups = read_templates_and_groups()
 
@@ -819,6 +835,7 @@ class ProjectSampleTask(generics.RetrieveAPIView):
     parser_classes = (JSONParser,)
     queryset = Project.objects.all()
     permission_required = all_permissions.projects_view
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     serializer_class = ProjectSerializer
 
     def post(self, request, *args, **kwargs):
@@ -854,6 +871,7 @@ class ProjectSampleTask(generics.RetrieveAPIView):
 class ProjectModelVersions(generics.RetrieveAPIView):
     parser_classes = (JSONParser,)
     permission_required = all_permissions.projects_view
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
 
     def get_queryset(self):
         return Project.objects.filter(organization=self.request.user.active_organization)
@@ -912,6 +930,7 @@ class ProjectModelVersions(generics.RetrieveAPIView):
 )
 class ProjectAnnotatorsAPI(generics.RetrieveAPIView):
     permission_required = all_permissions.projects_view
+    permission_classes = api_settings.DEFAULT_PERMISSION_CLASSES + _ENTERPRISE_PERMS
     queryset = Project.objects.all()
 
     def get(self, request, *args, **kwargs):

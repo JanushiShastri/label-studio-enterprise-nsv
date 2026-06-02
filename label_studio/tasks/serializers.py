@@ -30,6 +30,13 @@ from tasks.validation import TaskValidator
 from users.models import User
 from users.serializers import UserSerializer
 
+try:
+    from enterprise_features.models import ProjectMembership as _EntProjectMembership
+    from enterprise_features.models import ProjectRole as _EntProjectRole
+except ImportError:
+    _EntProjectMembership = None
+    _EntProjectRole = None
+
 logger = logging.getLogger(__name__)
 
 
@@ -262,11 +269,58 @@ class AnnotationStubSerializer(FlexFieldsModelSerializer):
         ]
 
 
+def _get_annotations_for_user(task, context):
+    """
+    Return serialized annotations for *task* filtered by the requesting user's role.
+
+    Managers and superusers see all annotations. Annotators see only their own.
+    Caches the per-(user, project) manager check in context['_ent_manager_cache']
+    so list serialization does not fire one query per task.
+    Filters annotator results in Python to preserve any prefetch_related cache.
+    """
+    request = context.get('request')
+    if not (request and hasattr(request, 'user')):
+        return AnnotationSerializer(task.annotations.all(), many=True, context=context).data
+
+    user = request.user
+    sees_all = user.is_superuser
+
+    if not sees_all and _EntProjectMembership is not None:
+        cache = context.setdefault('_ent_manager_cache', {})
+        key = (user.pk, task.project_id)
+        if key not in cache:
+            cache[key] = _EntProjectMembership.objects.filter(
+                project_id=task.project_id,
+                user=user,
+                role__in=[_EntProjectRole.MANAGER, _EntProjectRole.REVIEWER],
+            ).exists()
+        sees_all = cache[key]
+
+    if sees_all:
+        return AnnotationSerializer(task.annotations.all(), many=True, context=context).data
+
+    own = [a for a in task.annotations.all() if a.completed_by_id == user.pk or a.ground_truth]
+    data = AnnotationSerializer(own, many=True, context=context).data
+    # Safety net: nullify any completed_by that isn't the
+    # requesting user to prevent MobX store resolution errors
+    safe_data = []
+    for anno in data:
+        anno_copy = dict(anno)
+        if anno_copy.get('completed_by') != user.pk:
+            anno_copy['completed_by'] = None
+        safe_data.append(anno_copy)
+    return safe_data
+
+
 class TaskSimpleSerializer(FlexFieldsModelSerializer):
+    annotations = serializers.SerializerMethodField()
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields['annotations'] = AnnotationSerializer(many=True, default=[], context=self.context, read_only=True)
         self.fields['predictions'] = PredictionSerializer(many=True, default=[], context=self.context, read_only=True)
+
+    def get_annotations(self, task):
+        return _get_annotations_for_user(task, self.context)
 
     def to_representation(self, instance):
         project = instance.project
@@ -284,6 +338,11 @@ class TaskSimpleSerializer(FlexFieldsModelSerializer):
 
 class BaseTaskSerializer(FlexFieldsModelSerializer):
     """Task Serializer with project scheme configs validation"""
+
+    annotations = serializers.SerializerMethodField()
+
+    def get_annotations(self, task):
+        return _get_annotations_for_user(task, self.context)
 
     def project(self, task=None):
         """Take the project from context"""
@@ -913,7 +972,7 @@ class TaskWithAnnotationsAndPredictionsAndDraftsSerializer(TaskSerializer):
         annotations = task.annotations
 
         user = self._get_user()
-        if user and user.is_annotator:
+        if user and not user.is_superuser:
             annotations = annotations.filter(completed_by=user)
 
         return AnnotationSerializer(annotations, many=True, read_only=True, default=[], context=self.context).data
@@ -954,17 +1013,15 @@ class NextTaskSerializer(TaskWithAnnotationsAndPredictionsAndDraftsSerializer):
             user = self.context['request'].user
 
             if use_stub:
-                # Get annotations queryset and filter by user
-                annotations = task.annotations
-                if user.is_annotator:
-                    annotations = annotations.filter(completed_by=user)
-                else:
-                    annotations = annotations.filter(completed_by=user)
+                annotations = (
+                    task.annotations if user.is_superuser
+                    else task.annotations.filter(completed_by=user)
+                )
                 return AnnotationStubSerializer(annotations, many=True, read_only=True, context=self.context).data
             else:
                 annotations = super().get_annotations(task)
                 for annotation in annotations:
-                    if annotation.get('completed_by') == user.id:
+                    if user.is_superuser or annotation.get('completed_by') == user.id:
                         result.append(annotation)
         return result
 

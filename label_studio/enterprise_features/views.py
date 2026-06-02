@@ -1,18 +1,7 @@
 """
 REST API endpoints exposed under /api/enterprise/.
 
-Endpoints (full URL paths set in urls.py):
-
-  /api/enterprise/projects/<pid>/members/           CRUD project members
-  /api/enterprise/projects/<pid>/workflow/          GET/PATCH workflow settings
-  /api/enterprise/projects/<pid>/assignments/       bulk-create + list
-  /api/enterprise/projects/<pid>/next-task/         next annotation task
-  /api/enterprise/projects/<pid>/next-review/       next review item
-  /api/enterprise/projects/<pid>/progress/          dashboard summary
-  /api/enterprise/annotations/<aid>/review/         GET/POST review verdict
-
-These endpoints are gated by EnterpriseProjectAccessPermission so
-non-members get a clean 403 instead of a confusing empty list.
+See docs/API.md for the full list with curl examples.
 """
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -21,26 +10,42 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .agreement import compute_project_agreement
 from .models import (
+    AnnotationHistory,
     AnnotationReview,
+    AuditAction,
+    AuditEvent,
+    Comment,
+    CommentTarget,
     ProjectMembership,
     ProjectRole,
     ProjectWorkflowSettings,
     TaskAssignment,
+    Workspace,
+    WorkspaceMembership,
+    WorkspaceProject,
 )
 from .permissions import (
     EnterpriseProjectAccessPermission,
-    EnterpriseRoleRequiredPermission,
     is_org_admin,
 )
 from .serializers import (
+    AnnotationHistorySerializer,
     AnnotationReviewSerializer,
+    AuditEventSerializer,
+    CommentSerializer,
+    MemberPauseSerializer,
     ProjectMembershipSerializer,
     ProjectWorkflowSettingsSerializer,
     TaskAssignmentBulkCreateSerializer,
     TaskAssignmentSerializer,
+    WorkspaceMembershipSerializer,
+    WorkspaceProjectSerializer,
+    WorkspaceSerializer,
 )
 from .task_queue import (
+    AnnotatorBlocked,
     next_annotation_for_review,
     next_task_for_annotation,
     project_progress,
@@ -48,37 +53,34 @@ from .task_queue import (
 
 
 def _get_project_or_404(pk):
-    """Lookup helper that defers the host-app import."""
     from projects.models import Project
-
     return get_object_or_404(Project, pk=pk)
 
 
-# ---------------------------------------------------------------------------
+def _is_manager(request, project) -> bool:
+    if is_org_admin(request.user):
+        return True
+    return ProjectMembership.objects.filter(
+        project=project, user=request.user, role=ProjectRole.MANAGER
+    ).exists()
+
+
+# ===========================================================================
 # Membership
-# ---------------------------------------------------------------------------
+# ===========================================================================
 
 class ProjectMembershipViewSet(viewsets.ModelViewSet):
-    """List / create / delete project members.
-
-    Only managers (or org admins) can mutate; members can list.
-    """
+    """List / create / delete project members + pause/unpause actions."""
     serializer_class = ProjectMembershipSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        project_id = self.kwargs.get("project_id")
-        return ProjectMembership.objects.filter(project_id=project_id)
+        return ProjectMembership.objects.filter(
+            project_id=self.kwargs.get("project_id")
+        )
 
     def _check_manager(self, request, project):
-        if is_org_admin(request.user):
-            return
-        is_manager = ProjectMembership.objects.filter(
-            project=project,
-            user=request.user,
-            role=ProjectRole.MANAGER,
-        ).exists()
-        if not is_manager:
+        if not _is_manager(request, project):
             self.permission_denied(
                 request, message="Only project managers can change members."
             )
@@ -97,16 +99,45 @@ class ProjectMembershipViewSet(viewsets.ModelViewSet):
         self._check_manager(request, membership.project)
         return super().destroy(request, *args, **kwargs)
 
+    @action(detail=True, methods=["post"])
+    def pause(self, request, project_id=None, pk=None):
+        membership = self.get_object()
+        self._check_manager(request, membership.project)
+        ser = MemberPauseSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        membership.pause(reason=ser.validated_data.get("reason", ""))
+        AuditEvent.objects.log(
+            actor=request.user,
+            action=AuditAction.MEMBER_PAUSED,
+            target_kind="ProjectMembership",
+            target_id=membership.pk,
+            project=membership.project,
+            payload={"reason": ser.validated_data.get("reason", "")},
+        )
+        return Response(ProjectMembershipSerializer(membership).data)
 
-# ---------------------------------------------------------------------------
+    @action(detail=True, methods=["post"])
+    def unpause(self, request, project_id=None, pk=None):
+        membership = self.get_object()
+        self._check_manager(request, membership.project)
+        membership.unpause()
+        AuditEvent.objects.log(
+            actor=request.user,
+            action=AuditAction.MEMBER_UNPAUSED,
+            target_kind="ProjectMembership",
+            target_id=membership.pk,
+            project=membership.project,
+        )
+        return Response(ProjectMembershipSerializer(membership).data)
+
+
+# ===========================================================================
 # Workflow settings
-# ---------------------------------------------------------------------------
+# ===========================================================================
 
 class ProjectWorkflowSettingsView(APIView):
-    """GET or PATCH the per-project workflow settings."""
     permission_classes = [
-        permissions.IsAuthenticated,
-        EnterpriseProjectAccessPermission,
+        permissions.IsAuthenticated, EnterpriseProjectAccessPermission
     ]
 
     def _get_object(self, project_id):
@@ -124,60 +155,54 @@ class ProjectWorkflowSettingsView(APIView):
 
     def patch(self, request, project_id):
         obj = self._get_object(project_id)
-        # Only managers / admins should mutate.
-        if not is_org_admin(request.user):
-            is_manager = ProjectMembership.objects.filter(
-                project=obj.project,
-                user=request.user,
-                role=ProjectRole.MANAGER,
-            ).exists()
-            if not is_manager:
-                return Response(
-                    {"detail": "Only managers can change workflow settings."},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
+        if not _is_manager(request, obj.project):
+            return Response(
+                {"detail": "Only managers can change workflow settings."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         serializer = ProjectWorkflowSettingsSerializer(
             obj, data=request.data, partial=True
         )
         serializer.is_valid(raise_exception=True)
         serializer.save()
+        AuditEvent.objects.log(
+            actor=request.user,
+            action=AuditAction.WORKFLOW_UPDATED,
+            target_kind="ProjectWorkflowSettings",
+            target_id=obj.project_id,
+            project=obj.project,
+            payload=request.data,
+        )
         return Response(serializer.data)
 
 
-# ---------------------------------------------------------------------------
+# ===========================================================================
 # Assignments
-# ---------------------------------------------------------------------------
+# ===========================================================================
 
 class TaskAssignmentViewSet(viewsets.ModelViewSet):
-    """List + create individual assignments."""
     serializer_class = TaskAssignmentSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        project_id = self.kwargs["project_id"]
-        return TaskAssignment.objects.filter(task__project_id=project_id)
+        return TaskAssignment.objects.filter(
+            task__project_id=self.kwargs["project_id"]
+        )
 
     def perform_create(self, serializer):
         serializer.save(assigned_by=self.request.user)
 
 
 class TaskAssignmentBulkCreateView(APIView):
-    """Assign N tasks to M users in one call. Cartesian product."""
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, project_id):
         project = _get_project_or_404(project_id)
-        if not is_org_admin(request.user):
-            is_manager = ProjectMembership.objects.filter(
-                project=project,
-                user=request.user,
-                role=ProjectRole.MANAGER,
-            ).exists()
-            if not is_manager:
-                return Response(
-                    {"detail": "Only managers may bulk-assign."},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
+        if not _is_manager(request, project):
+            return Response(
+                {"detail": "Only managers may bulk-assign."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         serializer = TaskAssignmentBulkCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -201,9 +226,17 @@ class TaskAssignmentBulkCreateView(APIView):
             for tid in valid_task_ids
             for uid in data["user_ids"]
         ]
-        # ignore_conflicts so re-running the same bulk-assign is idempotent.
-        created = TaskAssignment.objects.bulk_create(
-            objs, ignore_conflicts=True
+        created = TaskAssignment.objects.bulk_create(objs, ignore_conflicts=True)
+        AuditEvent.objects.log(
+            actor=request.user,
+            action=AuditAction.ASSIGNMENT_CREATED,
+            target_kind="TaskAssignment",
+            project=project,
+            payload={
+                "n_tasks": len(valid_task_ids),
+                "n_users": len(data["user_ids"]),
+                "role": data["role"],
+            },
         )
         return Response(
             {
@@ -215,42 +248,43 @@ class TaskAssignmentBulkCreateView(APIView):
         )
 
 
-# ---------------------------------------------------------------------------
+# ===========================================================================
 # Queue endpoints
-# ---------------------------------------------------------------------------
+# ===========================================================================
 
 class NextTaskView(APIView):
     permission_classes = [
-        permissions.IsAuthenticated,
-        EnterpriseProjectAccessPermission,
+        permissions.IsAuthenticated, EnterpriseProjectAccessPermission
     ]
 
     def get(self, request, project_id):
         project = _get_project_or_404(project_id)
         self.check_object_permissions(request, project)
 
-        task = next_task_for_annotation(request.user, project)
+        try:
+            task = next_task_for_annotation(request.user, project)
+        except AnnotatorBlocked as e:
+            return Response(
+                {"detail": e.reason, "blocked": True},
+                status=status.HTTP_409_CONFLICT,
+            )
         if task is None:
             return Response(
                 {"detail": "No tasks available."},
                 status=status.HTTP_204_NO_CONTENT,
             )
-        # We keep the response deliberately small — the existing
-        # /api/tasks/<id>/ endpoint already handles full task hydration.
         return Response({"task_id": task.id})
 
 
 class NextReviewView(APIView):
     permission_classes = [
-        permissions.IsAuthenticated,
-        EnterpriseProjectAccessPermission,
+        permissions.IsAuthenticated, EnterpriseProjectAccessPermission
     ]
 
     def get(self, request, project_id):
         project = _get_project_or_404(project_id)
         self.check_object_permissions(request, project)
 
-        # Reviewer role required.
         if not is_org_admin(request.user):
             membership = ProjectMembership.objects.filter(
                 project=project, user=request.user
@@ -269,19 +303,40 @@ class NextReviewView(APIView):
                 {"detail": "No annotations awaiting review."},
                 status=status.HTTP_204_NO_CONTENT,
             )
-        return Response(
-            {
-                "annotation_id": annotation.id,
-                "task_id": annotation.task_id,
-                "annotator_id": annotation.completed_by_id,
-            }
+
+        # Count total pending so the UI can show "X in queue".
+        from django.db.models import Q as _Q
+        from .models import AnnotationReviewStatus as _ARS
+        from tasks.models import Annotation as _Ann
+        pending_qs = _Ann.objects.filter(
+            task__project=project,
+            was_cancelled=False,
+        ).filter(
+            _Q(enterprise_review__isnull=True)
+            | _Q(enterprise_review__status__in=[
+                _ARS.PENDING, _ARS.FIX_REQUESTED,
+            ])
         )
+        from .models import ProjectWorkflowSettings as _WFS
+        try:
+            wf = project.enterprise_workflow
+            if wf.block_self_review:
+                pending_qs = pending_qs.exclude(completed_by=request.user)
+        except _WFS.DoesNotExist:
+            pass
+        pending_count = pending_qs.count()
+
+        return Response({
+            "annotation_id": annotation.id,
+            "task_id": annotation.task_id,
+            "annotator_id": annotation.completed_by_id,
+            "pending_count": pending_count,
+        })
 
 
 class ProjectProgressView(APIView):
     permission_classes = [
-        permissions.IsAuthenticated,
-        EnterpriseProjectAccessPermission,
+        permissions.IsAuthenticated, EnterpriseProjectAccessPermission
     ]
 
     def get(self, request, project_id):
@@ -290,17 +345,27 @@ class ProjectProgressView(APIView):
         return Response(project_progress(project))
 
 
-# ---------------------------------------------------------------------------
+class ProjectAgreementView(APIView):
+    """Compute inter-rater agreement for this project."""
+    permission_classes = [
+        permissions.IsAuthenticated, EnterpriseProjectAccessPermission
+    ]
+
+    def get(self, request, project_id):
+        project = _get_project_or_404(project_id)
+        self.check_object_permissions(request, project)
+        try:
+            iou_threshold = float(request.query_params.get("iou_threshold", 0.5))
+        except ValueError:
+            iou_threshold = 0.5
+        return Response(compute_project_agreement(project, iou_threshold))
+
+
+# ===========================================================================
 # Review submission
-# ---------------------------------------------------------------------------
+# ===========================================================================
 
 class AnnotationReviewView(APIView):
-    """
-    GET or POST a review verdict on a specific annotation.
-
-    POST body: { "status": "accepted" | "rejected" | "fix_requested",
-                  "comment": "optional text" }
-    """
     permission_classes = [permissions.IsAuthenticated]
 
     def _annotation(self, annotation_id):
@@ -317,8 +382,6 @@ class AnnotationReviewView(APIView):
 
     def post(self, request, annotation_id):
         anno = self._annotation(annotation_id)
-
-        # Reviewer role check.
         if not is_org_admin(request.user):
             membership = ProjectMembership.objects.filter(
                 project=anno.task.project, user=request.user
@@ -338,7 +401,6 @@ class AnnotationReviewView(APIView):
         serializer.is_valid(raise_exception=True)
         serializer.save(reviewer=request.user)
 
-        # Mark the matching reviewer assignment done.
         TaskAssignment.objects.filter(
             task=anno.task,
             user=request.user,
@@ -346,4 +408,256 @@ class AnnotationReviewView(APIView):
             completed_at__isnull=True,
         ).update(completed_at=timezone.now())
 
+        AuditEvent.objects.log(
+            actor=request.user,
+            action=AuditAction.REVIEW_SUBMITTED,
+            target_kind="Annotation",
+            target_id=anno.pk,
+            project=anno.task.project,
+            payload={"status": review.status},
+        )
+
         return Response(serializer.data)
+
+
+# ===========================================================================
+# Annotation history
+# ===========================================================================
+
+class AnnotationHistoryView(APIView):
+    """Read-only timeline of an annotation's edits."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, annotation_id):
+        from tasks.models import Annotation
+        anno = get_object_or_404(Annotation, pk=annotation_id)
+
+        # Permission gate via project membership.
+        project = anno.task.project
+        if not is_org_admin(request.user) and not ProjectMembership.objects.filter(
+            project=project, user=request.user
+        ).exists():
+            return Response(
+                {"detail": "Not a member of this project."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        qs = AnnotationHistory.objects.filter(annotation=anno).order_by("captured_at")
+        return Response(AnnotationHistorySerializer(qs, many=True).data)
+
+
+# ===========================================================================
+# Workspaces
+# ===========================================================================
+
+class WorkspaceViewSet(viewsets.ModelViewSet):
+    """Workspace CRUD scoped to the user's organization."""
+    serializer_class = WorkspaceSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        org = getattr(self.request.user, "active_organization", None)
+        qs = Workspace.objects.all()
+        if org is not None:
+            qs = qs.filter(organization=org)
+        # Non-admins only see workspaces they're a member of.
+        if not is_org_admin(self.request.user):
+            qs = qs.filter(memberships__user=self.request.user).distinct()
+        return qs
+
+    def perform_create(self, serializer):
+        org = getattr(self.request.user, "active_organization", None)
+        ws = serializer.save(
+            organization=org,
+            created_by=self.request.user,
+        )
+        # Creator is automatically a workspace admin.
+        WorkspaceMembership.objects.create(
+            workspace=ws, user=self.request.user,
+            is_admin=True, can_create_projects=True,
+        )
+
+
+class WorkspaceMembershipViewSet(viewsets.ModelViewSet):
+    serializer_class = WorkspaceMembershipSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return WorkspaceMembership.objects.filter(
+            workspace_id=self.kwargs["workspace_id"]
+        )
+
+    def create(self, request, *args, **kwargs):
+        ws = get_object_or_404(Workspace, pk=self.kwargs["workspace_id"])
+        if not _is_workspace_admin(request.user, ws):
+            return Response(
+                {"detail": "Workspace admin required."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        request.data["workspace"] = ws.id
+        return super().create(request, *args, **kwargs)
+
+
+class WorkspaceProjectsView(APIView):
+    """Add a project to a workspace, or list workspace's projects."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, workspace_id):
+        qs = WorkspaceProject.objects.filter(workspace_id=workspace_id)
+        return Response(WorkspaceProjectSerializer(qs, many=True).data)
+
+    def post(self, request, workspace_id):
+        ws = get_object_or_404(Workspace, pk=workspace_id)
+        if not _is_workspace_admin(request.user, ws):
+            return Response(
+                {"detail": "Workspace admin required."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        project_id = request.data.get("project")
+        if not project_id:
+            return Response(
+                {"detail": "project (id) required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        # Reassign — the OneToOne on `project` means a project belongs to
+        # exactly one workspace; updating moves it.
+        link, created = WorkspaceProject.objects.update_or_create(
+            project_id=project_id,
+            defaults={"workspace_id": workspace_id},
+        )
+        return Response(
+            WorkspaceProjectSerializer(link).data,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+def _is_workspace_admin(user, workspace) -> bool:
+    if is_org_admin(user):
+        return True
+    return WorkspaceMembership.objects.filter(
+        workspace=workspace, user=user, is_admin=True
+    ).exists()
+
+
+# ===========================================================================
+# Comments
+# ===========================================================================
+
+class CommentViewSet(viewsets.ModelViewSet):
+    """
+    Comments scoped to a project. URL is /projects/<pid>/comments/.
+    Filter by parent_kind + parent_id with query params, e.g.:
+        ?parent_kind=task&parent_id=123
+    """
+    serializer_class = CommentSerializer
+    permission_classes = [
+        permissions.IsAuthenticated, EnterpriseProjectAccessPermission
+    ]
+
+    def get_queryset(self):
+        qs = Comment.objects.filter(project_id=self.kwargs["project_id"])
+        kind = self.request.query_params.get("parent_kind")
+        pid = self.request.query_params.get("parent_id")
+        if kind:
+            qs = qs.filter(parent_kind=kind)
+        if pid:
+            qs = qs.filter(parent_id=pid)
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        project = _get_project_or_404(self.kwargs["project_id"])
+        self.check_object_permissions(request, project)
+        request.data["project"] = project.id
+        return super().create(request, *args, **kwargs)
+
+    def perform_create(self, serializer):
+        serializer.save(author=self.request.user)
+
+    # resolve is a standalone APIView (see CommentResolveView below) to avoid
+    # DRF @action + manual URL-wiring 405 bug with session auth.
+
+
+class CommentResolveView(APIView):
+    """POST /api/enterprise/projects/<project_id>/comments/<pk>/mark-resolved/"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, project_id, pk):
+        comment = get_object_or_404(Comment, pk=pk, project_id=project_id)
+        comment.resolve(by_user=request.user)
+        return Response(CommentSerializer(comment).data)
+
+
+# ===========================================================================
+# Audit log query
+# ===========================================================================
+
+class AuditEventListView(APIView):
+    """
+    Read-only list of audit events. Supports filtering by:
+      - project_id (path param if /projects/<pid>/audit/, else ?project=<id>)
+      - actor=<user_id>
+      - action=<action_string>
+      - target_kind=<kind>
+      - since=<iso8601>
+    Paginated via ?limit=N&offset=M (default 100, max 1000).
+
+    Only org admins can read across all projects; managers can read for
+    projects they manage.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, project_id=None):
+        qs = AuditEvent.objects.all().select_related("actor", "project")
+
+        if project_id is not None:
+            project = _get_project_or_404(project_id)
+            # Any project member can read the audit log for accountability;
+            # org admins always pass.
+            is_member = (
+                is_org_admin(request.user)
+                or ProjectMembership.objects.filter(
+                    project=project, user=request.user
+                ).exists()
+            )
+            if not is_member:
+                return Response(
+                    {"detail": "Project membership required to view audit log."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            qs = qs.filter(project=project)
+        else:
+            if not is_org_admin(request.user):
+                return Response(
+                    {"detail": "Org admin required for cross-project audit view."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        # Apply filters.
+        for param, field in [
+            ("actor", "actor_id"),
+            ("action", "action"),
+            ("target_kind", "target_kind"),
+        ]:
+            val = request.query_params.get(param)
+            if val:
+                qs = qs.filter(**{field: val})
+
+        since = request.query_params.get("since")
+        if since:
+            qs = qs.filter(timestamp__gte=since)
+
+        try:
+            limit = min(int(request.query_params.get("limit", 100)), 1000)
+            offset = int(request.query_params.get("offset", 0))
+        except ValueError:
+            limit, offset = 100, 0
+
+        total = qs.count()
+        page = qs[offset:offset + limit]
+
+        return Response({
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "results": AuditEventSerializer(page, many=True).data,
+        })
